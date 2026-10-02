@@ -131,3 +131,56 @@ def test_complete_zero_pv_inputs_do_not_fall_back_to_flow_total():
         "pv1Power": 0, "pv2Power": 0, "ct2Power": 0, "energyFlowPvTotalPower": 100,
     })
     assert result["pvPower"] == 0
+
+
+@pytest.mark.parametrize("packet", [b"", b"short", frame(), frame(segment(5, count=1)), frame(b"\x00", count=1), frame(segment(999, 1))])
+def test_no_usable_registers_produce_no_update(packet):
+    assert make_parser().parse_message(packet) is None
+
+
+
+def test_two_valid_segments_before_truncated_third_only_update_present_values(caplog):
+    packet = frame(segment(28, 5, 6100), segment(6, 2), segment(5, *([1] * 101), count=821))
+    with caplog.at_level(logging.DEBUG):
+        result = make_parser().parse_message(packet)
+    assert result["batteryPower"] == 6100
+    assert result["batteryExport"] == 6100
+    assert result["systemRunStatus"] == 2
+    assert "code" not in result
+    assert "systemRunMode" not in result
+    for key in ("gridPower", "pvPower", "loadPower", "batterySoc", "gridFrequency"):
+        assert key not in result
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert "1642" in caplog.text
+    assert "have 202" in caplog.text
+    assert "params_num=821" in caplog.text
+    assert "seg_addr=5" in caplog.text
+    assert "hex=" in caplog.text
+
+
+
+def test_truncated_header_diagnostics_are_debug(caplog):
+    with caplog.at_level(logging.DEBUG):
+        assert make_parser().parse_message(frame(b"\x00\x01\x00", count=1)) is None
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert "hex=" in caplog.text
+
+
+
+def test_every_truncation_boundary_preserves_only_complete_segments():
+    parser = make_parser()
+    packet = frame(segment(28, 5, 6100), segment(6, 2), segment(5, 3))
+    for end in range(len(packet) + 1):
+        result = parser.parse_message(packet[:end])
+        if end < 38:  # 24-byte header + count + first 8+4-byte segment
+            assert result is None
+            continue
+        assert result["batteryPower"] == 6100
+        assert result["batteryExport"] == 6100
+        assert "gridPower" not in result
+        if end < 48:
+            assert "systemRunStatus" not in result
+        if end < 58:
+            assert "code" not in result
+        else:
+            assert result["code"] == "Electricity Sell Mode"

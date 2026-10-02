@@ -93,7 +93,7 @@ class PayloadParser:
 
         # First 2 bytes are segment count
         segment_count = (payload[0] << 8) | payload[1]
-        _LOGGER.debug("PayloadParser: segment_count = %d, total data = %d bytes", 
+        _LOGGER.debug("PayloadParser: segment_count = %d, total data = %d bytes",
                      segment_count, len(payload))
 
         segments = []
@@ -101,7 +101,11 @@ class PayloadParser:
 
         for i in range(segment_count):
             if pos + 8 > len(payload):
-                _LOGGER.debug("Not enough data for segment %d header", i)
+                _LOGGER.debug(
+                    "Incomplete segment %d header: payload_bytes=%d, offset=%d, "
+                    "available=%d, hex=%s",
+                    i, len(payload), pos, len(payload) - pos, payload[:64].hex(),
+                )
                 break
 
             # Each segment header is 8 bytes (4 x 16-bit values)
@@ -114,8 +118,13 @@ class PayloadParser:
             # Values length is params_num * 2 (each param is 16 bits)
             values_len = params_num * 2
             if pos + values_len > len(payload):
-                _LOGGER.debug("Segment %d: not enough data (need %d, have %d)",
-                               i, values_len, len(payload) - pos)
+                _LOGGER.debug(
+                    "Segment %d: not enough data (need %d, have %d); "
+                    "payload_bytes=%d, seg_id=%d, seg_type=%d, seg_addr=%d, "
+                    "params_num=%d, hex=%s",
+                    i, values_len, len(payload) - pos, len(payload),
+                    seg_id, seg_type, seg_addr, params_num, payload[:64].hex(),
+                )
                 break
 
             seg_values = payload[pos:pos + values_len]
@@ -200,7 +209,7 @@ class DynamicTelemetryParser:
     def parse_message(self, data: bytes) -> Optional[Dict[str, Any]]:
         """Parse binary telemetry message into dict."""
         if not data or len(data) < HEADER_SIZE:
-            _LOGGER.warning("Message too short: %d bytes", len(data) if data else 0)
+            _LOGGER.debug("Message too short: %d bytes", len(data) if data else 0)
             return None
 
         # Parse header
@@ -224,6 +233,9 @@ class DynamicTelemetryParser:
 
         # Build telemetry data
         result = self._build_telemetry_data(segments, header)
+        if not any(not key.startswith("_") for key in result):
+            _LOGGER.debug("No known telemetry registers in message")
+            return None
         
         # Map to legacy entity names and compute derived values
         result = self._compute_derived_values(result)
