@@ -114,3 +114,8 @@ Switching to Amber for wholesale electricity rates? Use code **QVLA4DT4** for **
 ## License
 
 This project is licensed under the MIT License.
+
+### Partial MQTT telemetry regression checks
+
+See [partial telemetry reporting](docs/partial-telemetry.md) for the ported fixes,
+commit revert points, regression tests, and device verification notes.
