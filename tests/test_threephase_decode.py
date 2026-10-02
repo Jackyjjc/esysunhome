@@ -131,3 +131,24 @@ def test_explicit_zero_resets_cached_battery_energy():
 
     assert cached["dailyBattCharge"] == 0
     assert cached["dailyBattDischarge"] == 0
+
+
+def test_partial_three_phase_sources_do_not_normalize_or_invent_pv():
+    result = _decode(3, {"totalPowerOfGridInFlow": 800, "loadRealTimePower": 500})
+    assert result["gridPower"] == 800
+    assert result["loadPower"] == 500
+    assert "pvPower" not in result
+    assert "batteryPower" not in result
+
+
+def test_three_phase_missing_battery_direction_does_not_normalize():
+    result = _decode(3, {
+        "pv1Power": 3000, "pv2Power": 0, "ct2Power": 0,
+        "totalPowerOfGridInFlow": 800, "batteryPower": 500,
+        "loadRealTimePower": 100,
+    })
+    assert result["pvPower"] == 3000
+    assert result["gridPower"] == 800
+    assert result["batteryPower"] == 500
+    assert "batteryImport" not in result
+    assert "batteryExport" not in result

@@ -440,7 +440,9 @@ class DynamicTelemetryParser:
         # battery), leaving load fixed; we then dump any rounding leftover on the
         # largest flow so pv + grid + battery == load exactly. Signed convention
         # here: pv >= 0; grid +import/-export; batt +discharge/-charge.
-        if self.tp_type == 3:
+        if self.tp_type == 3 and all(
+            key in result for key in ("pvPower", "gridPower", "batteryImport", "batteryExport", "loadPower")
+        ):
             pv = float(result.get("pvPower", 0) or 0)
             grid = float(result.get("gridPower", 0) or 0)
             batt = float(result.get("batteryExport", 0) or 0) - float(
