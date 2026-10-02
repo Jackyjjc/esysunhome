@@ -310,7 +310,7 @@ class DynamicTelemetryParser:
             result["acPvPower"] = max(0, values["ct2Power"])
         if pv_keys and all(key in values for key in pv_keys):
             total = sum(values[key] for key in dc_keys) + max(0, values.get("ct2Power", 0))
-            result["pvPower"] = total or values.get("energyFlowPvTotalPower", 0)
+            result["pvPower"] = total
         elif "energyFlowPvTotalPower" in values:
             result["pvPower"] = values["energyFlowPvTotalPower"]
         if "pvPower" in result:
@@ -347,10 +347,9 @@ class DynamicTelemetryParser:
         # === BATTERY POWER ===
         # Standard convention: Positive = Charging, Negative = Discharging
         if any(k in values for k in ("energyFlowBattPower", "energyFlowBatt", "batteryPower")):
-            raw_batt_power = (
-                values.get("energyFlowBattPower") or
-                values.get("energyFlowBatt") or
-                values.get("batteryPower") or 0
+            raw_batt_power = next(
+                values[key] for key in ("energyFlowBattPower", "energyFlowBatt", "batteryPower")
+                if key in values
             )
 
             result["batteryPower"] = abs(raw_batt_power)
@@ -424,12 +423,11 @@ class DynamicTelemetryParser:
 
         # === LOAD POWER ===
         if any(k in values for k in ("energyFlowLoadTotalPower", "energyFlowLoad", "loadRealTimePower", "loadActivePower", "loadPower")):
-            load_power = (
-                values.get("energyFlowLoadTotalPower") or
-                values.get("energyFlowLoad") or
-                values.get("loadRealTimePower") or
-                values.get("loadActivePower") or
-                values.get("loadPower") or 0
+            load_power = next(
+                values[key] for key in (
+                    "energyFlowLoadTotalPower", "energyFlowLoad", "loadRealTimePower",
+                    "loadActivePower", "loadPower",
+                ) if key in values
             )
             result["loadPower"] = load_power
             result["loadLine"] = 1 if load_power > 10 else 0

@@ -111,3 +111,23 @@ def test_none_measurements_are_absent(key):
 def test_primary_zero_alias_is_preserved(primary, alias):
     result = make_parser()._compute_derived_values({primary: 0, alias: 40})
     assert result[alias] == 0
+
+
+@pytest.mark.parametrize("primary", ["energyFlowBattPower", "energyFlowBatt"])
+def test_zero_ac_battery_power_does_not_fall_back_to_dc(primary):
+    result = make_parser()._compute_derived_values({primary: 0, "batteryPower": 100, "batteryStatus": 5})
+    assert result["batteryPower"] == 0
+    assert result["batteryExport"] == 0
+
+
+@pytest.mark.parametrize("primary", ["energyFlowLoadTotalPower", "energyFlowLoad", "loadRealTimePower", "loadActivePower"])
+def test_zero_load_reading_does_not_fall_back(primary):
+    result = make_parser()._compute_derived_values({primary: 0, "loadPower": 100})
+    assert result["loadPower"] == 0
+
+
+def test_complete_zero_pv_inputs_do_not_fall_back_to_flow_total():
+    result = make_parser()._compute_derived_values({
+        "pv1Power": 0, "pv2Power": 0, "ct2Power": 0, "energyFlowPvTotalPower": 100,
+    })
+    assert result["pvPower"] == 0
