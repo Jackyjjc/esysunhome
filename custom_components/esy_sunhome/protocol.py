@@ -159,7 +159,6 @@ class DynamicTelemetryParser:
         # ESY energyFlowGridPower figure, so it is intentionally NOT aliased here.
         self._legacy_key_map = {
             "battTotalSoc": "batterySoc",
-            "ct1Power": "gridPower",
             "loadRealTimePower": "loadPower",
             "gridFreq": "gridFrequency",
             "gridVolt": "gridVoltage",
@@ -294,208 +293,133 @@ class DynamicTelemetryParser:
         """Compute derived values for compatibility."""
         result = dict(values)
         
-        # === PV POWER ===
-        # DC PV: pv1Power + pv2Power (panels connected to inverter DC inputs)
-        # AC PV: ct2Power when positive (AC-coupled solar, measured by CT2)
-        # Total PV = DC PV + AC PV
-        if any(k in values for k in ("pv1Power", "pv2Power", "energyFlowPvTotalPower", "ct2Power")):
-            pv1 = values.get("pv1Power", 0) or 0
-            pv2 = values.get("pv2Power", 0) or 0
-            dc_pv_power = pv1 + pv2
-            
-            # ct2Power measures AC-coupled solar when positive
-            # (when negative, it's consumption, not generation)
-            ct2_power = values.get("ct2Power", 0) or 0
-            ac_pv_power = max(0, ct2_power)  # Only count positive values as AC PV
-            
-            # energyFlowPvTotalPower is the app's display value - may include both
-            energy_flow_pv = values.get("energyFlowPvTotalPower", 0) or 0
-            
-            # Calculate total PV power
-            # If we have DC PV, add AC PV to get total
-            # Otherwise fall back to energyFlowPvTotalPower
-            if dc_pv_power > 0 or ac_pv_power > 0:
-                total_pv_power = dc_pv_power + ac_pv_power
+        # Only combine inputs present in this packet. A register absent from
+        # the device's protocol is not an input; a defined but absent register
+        # is missing telemetry and must not be treated as zero.
+        pv_keys = ("pv1Power", "pv2Power", "ct2Power")
+        if self.protocol:
+            defined = {reg.data_key for reg in self.protocol.input_registers.values()}
+            defined.update(reg.data_key for reg in self.protocol.holding_registers.values())
+            pv_keys = tuple(key for key in pv_keys if key in defined or key in values)
+        dc_keys = tuple(key for key in pv_keys if key != "ct2Power")
+        if dc_keys and all(key in values for key in dc_keys):
+            result["dcPvPower"] = sum(values[key] for key in dc_keys)
+        if "ct2Power" in values:
+            result["acPvPower"] = max(0, values["ct2Power"])
+        if pv_keys and all(key in values for key in pv_keys):
+            total = sum(values[key] for key in dc_keys) + max(0, values.get("ct2Power", 0))
+            result["pvPower"] = total or values.get("energyFlowPvTotalPower", 0)
+        elif "energyFlowPvTotalPower" in values:
+            result["pvPower"] = values["energyFlowPvTotalPower"]
+        if "pvPower" in result:
+            result["pvLine"] = int(result["pvPower"] > 10)
+
+        # Grid candidates are complete measurements, in HA sign convention
+        # (+import). Preserve the existing significant-reading preference,
+        # but fall back only to an observed reading, including a genuine zero.
+        candidates = []
+        if self.tp_type == 3:
+            if "totalPowerOfGridInFlow" in values:
+                candidates.append(round(values["totalPowerOfGridInFlow"]))
+            if "totalgridActivePower" in values:
+                candidates.append(-values["totalgridActivePower"])
             else:
-                total_pv_power = int(energy_flow_pv)
-            
-            result["pvPower"] = total_pv_power
-            result["dcPvPower"] = dc_pv_power  # ESY PV (DC-coupled)
-            result["acPvPower"] = ac_pv_power  # AC PV (AC-coupled from CT2)
-            result["pv1Power"] = pv1
-            result["pv2Power"] = pv2
-            result["pvLine"] = 1 if total_pv_power > 10 else 0
-            
-            _LOGGER.debug("PV: pv1=%d, pv2=%d (DC=%d), ct2=%d (AC=%d), energyFlow=%d -> total=%d",
-                         pv1, pv2, dc_pv_power, ct2_power, ac_pv_power, int(energy_flow_pv), total_pv_power)
-        
-        # === GRID POWER ===
-        # Different inverter setups use different sensors for grid power:
-        # - Some use ct1Power (with sign)
-        # - Some use ct2Power (but positive ct2Power = AC PV, not grid!)
-        # - gridActivePower is often accurate but sometimes has scaling issues
-        # - energyFlowGridPower matches the app display
-        # Negative values = importing FROM grid
-        if any(k in values for k in ("ct1Power", "gridActivePower", "totalgridActivePower", "phaseAgridActivePower", "totalPowerOfGridInFlow", "energyFlowGridPower", "energyFlowGrid")):
-            ct1_power = values.get("ct1Power") or 0
-            ct2_power = values.get("ct2Power") or 0
-            grid_active_power = values.get("gridActivePower") or 0
-            energy_flow_grid = values.get("energyFlowGridPower", 0) or values.get("energyFlowGrid", 0) or 0
-
-            # Three-phase models don't expose ct1Power/gridActivePower; their grid
-            # power comes from totalgridActivePower, or the sum of the per-phase
-            # active powers. Same ESY sign convention (negative = importing).
-            total_grid_active = values.get("totalgridActivePower") or 0
-            if not total_grid_active:
-                per_phase = (
-                    (values.get("phaseAgridActivePower") or 0)
-                    + (values.get("phaseBgridActivePower") or 0)
-                    + (values.get("phaseCgridActivePower") or 0)
-                )
-                total_grid_active = per_phase
-
-            # grid_power is computed in HA convention here: positive = import,
-            # negative = export. The raw CT/active registers use ESY's convention
-            # (negative = import) and are sign-flipped; the inverter in-flow figure
-            # used by 3-phase models (totalPowerOfGridInFlow) is already +import.
-            if self.tp_type == 3:
-                # ct1Power is a single-phase CT clamp (phase A only); on a 3-phase
-                # unit it under-reports whole-site grid, so exclude it. Prefer the
-                # inverter in-flow figure the ESY app shows (already +import), then
-                # the whole-site active total, then the ESY energy-flow grid figure.
-                flow_inflow = values.get("totalPowerOfGridInFlow")
-                if flow_inflow is not None and abs(flow_inflow) > 10:
-                    grid_power = round(flow_inflow)          # already +import
-                    grid_source = "flow3p"
-                elif abs(total_grid_active) > 10:
-                    grid_power = -total_grid_active          # ESY -import -> +import
-                    grid_source = "3phase"
-                elif abs(grid_active_power) > 10:
-                    grid_power = -grid_active_power
-                    grid_source = "active"
-                elif abs(energy_flow_grid) > 10:
-                    grid_power = -int(energy_flow_grid)
-                    grid_source = "flow"
-                else:
-                    grid_power = -(total_grid_active or grid_active_power or int(energy_flow_grid))
-                    grid_source = "fallback3p"
-            else:
-                # Single-phase: prefer ct1Power if it has significant magnitude,
-                # otherwise fall back. NOTE: ct2Power when positive is AC-coupled
-                # PV, not grid. Values are ESY raw (negative = import); flip below.
-                if abs(ct1_power) > 10:
-                    esy_raw = ct1_power
-                    grid_source = "ct1"
-                elif abs(grid_active_power) > 10:
-                    esy_raw = grid_active_power
-                    grid_source = "active"
-                elif abs(energy_flow_grid) > 10:
-                    esy_raw = int(energy_flow_grid)
-                    grid_source = "flow"
-                elif ct2_power < -10:
-                    # Only use ct2Power for grid when it's NEGATIVE (not AC PV).
-                    esy_raw = ct2_power
-                    grid_source = "ct2"
-                else:
-                    esy_raw = ct1_power or grid_active_power or int(energy_flow_grid)
-                    grid_source = "fallback"
-                grid_power = -esy_raw  # Flip ESY convention -> HA (+import)
-
-            # HA convention: gridPower positive = import, negative = export.
+                phases = ("phaseAgridActivePower", "phaseBgridActivePower", "phaseCgridActivePower")
+                if all(key in values for key in phases):
+                    candidates.append(-sum(values[key] for key in phases))
+        elif "ct1Power" in values:
+            candidates.append(-values["ct1Power"])
+        for key in ("gridActivePower", "energyFlowGridPower", "energyFlowGrid"):
+            if key in values:
+                candidates.append(-values[key])
+        # A positive CT2 measures AC solar, so cannot imply zero grid power.
+        if self.tp_type == 1 and values.get("ct2Power", 0) < -10:
+            candidates.append(-values["ct2Power"])
+        if candidates:
+            grid_power = next((power for power in candidates if abs(power) > 10), candidates[0])
             result["gridPower"] = grid_power
-            if grid_power > 0:
-                result["gridImport"] = grid_power
-                result["gridExport"] = 0
-                result["gridLine"] = 1
-            elif grid_power < 0:
-                result["gridImport"] = 0
-                result["gridExport"] = -grid_power
-                result["gridLine"] = 1
-            else:
-                result["gridImport"] = 0
-                result["gridExport"] = 0
-                result["gridLine"] = 0
+            result["gridImport"] = max(0, grid_power)
+            result["gridExport"] = max(0, -grid_power)
+            result["gridLine"] = int(grid_power != 0)
 
-            _LOGGER.debug("Grid: ct1=%d, ct2=%d, active=%d, total3p=%d, flow=%d -> power=%d [%s] (import=%d, export=%d)",
-                         ct1_power, ct2_power, grid_active_power, total_grid_active, int(energy_flow_grid),
-                         grid_power, grid_source, result["gridImport"], result["gridExport"])
-        
         # === BATTERY POWER ===
         # Standard convention: Positive = Charging, Negative = Discharging
-        if any(k in values for k in ("energyFlowBattPower", "energyFlowBatt", "batteryPower", "batteryStatus")):
+        if any(k in values for k in ("energyFlowBattPower", "energyFlowBatt", "batteryPower")):
             raw_batt_power = (
                 values.get("energyFlowBattPower") or
                 values.get("energyFlowBatt") or
                 values.get("batteryPower") or 0
             )
 
-            battery_status = values.get("batteryStatus", 0) or 0
-            
-            # Status text mapping
-            BATTERY_STATUS_TEXT = {
-                0: "Standby",
-                1: "Charging",
-                2: "Charge Topping",
-                3: "Float Charge",
-                4: "Full",
-                5: "Discharging",
-            }
-            
-            # Determine charge/discharge based on status code
-            if battery_status == 5:
-                # Discharging
-                is_charging = False
-                is_discharging = True
-                status_text = "Discharging"
-            elif battery_status in (1, 2, 3, 6):
-                # Charging (various charging states)
-                is_charging = True
-                is_discharging = False
-                status_text = BATTERY_STATUS_TEXT.get(battery_status, "Charging")
-            elif battery_status == 4:
-                # Full - not actively charging/discharging
-                is_charging = False
-                is_discharging = False
-                status_text = "Full"
-            else:
-                # 0 or unknown - standby/idle
-                is_charging = False
-                is_discharging = False
-                status_text = "Standby"
-            
-            # Make battery power absolute since direction comes from status
-            batt_power = abs(raw_batt_power)
-            
-            # If power is 0 but status says full, keep full status
-            # If power is 0 and status is not 4 (full), show as standby
-            if batt_power == 0 and battery_status != 4:
-                is_charging = False
-                is_discharging = False
-                status_text = "Standby"
-            
-            result["batteryPower"] = batt_power
-            result["batteryStatus"] = battery_status
-            
-            # Directional battery power for HA sensors
-            if is_discharging and batt_power > 0:
-                result["batteryImport"] = 0
-                result["batteryExport"] = batt_power  # Discharging = export (from battery)
-                result["batteryStatusText"] = status_text
-                result["batteryLine"] = 1
-            elif is_charging and batt_power > 0:
-                result["batteryImport"] = batt_power  # Charging = import (into battery)
-                result["batteryExport"] = 0
-                result["batteryStatusText"] = status_text
-                result["batteryLine"] = 2
-            else:
-                result["batteryImport"] = 0
-                result["batteryExport"] = 0
-                result["batteryStatusText"] = status_text
-                result["batteryLine"] = 0
-            
-            _LOGGER.debug("Battery: raw=%d, status=%d (%s), power=%d", 
-                         raw_batt_power, battery_status, status_text, batt_power)
-        
+            result["batteryPower"] = abs(raw_batt_power)
+            if "batteryStatus" in values:
+                battery_status = values["batteryStatus"]
+
+                # Status text mapping
+                BATTERY_STATUS_TEXT = {
+                    0: "Standby",
+                    1: "Charging",
+                    2: "Charge Topping",
+                    3: "Float Charge",
+                    4: "Full",
+                    5: "Discharging",
+                }
+
+                # Determine charge/discharge based on status code
+                if battery_status == 5:
+                    # Discharging
+                    is_charging = False
+                    is_discharging = True
+                    status_text = "Discharging"
+                elif battery_status in (1, 2, 3, 6):
+                    # Charging (various charging states)
+                    is_charging = True
+                    is_discharging = False
+                    status_text = BATTERY_STATUS_TEXT.get(battery_status, "Charging")
+                elif battery_status == 4:
+                    # Full - not actively charging/discharging
+                    is_charging = False
+                    is_discharging = False
+                    status_text = "Full"
+                else:
+                    # 0 or unknown - standby/idle
+                    is_charging = False
+                    is_discharging = False
+                    status_text = "Standby"
+
+                # Make battery power absolute since direction comes from status
+                batt_power = abs(raw_batt_power)
+
+                # If power is 0 but status says full, keep full status
+                # If power is 0 and status is not 4 (full), show as standby
+                if batt_power == 0 and battery_status != 4:
+                    is_charging = False
+                    is_discharging = False
+                    status_text = "Standby"
+
+                result["batteryPower"] = batt_power
+                result["batteryStatus"] = battery_status
+
+                # Directional battery power for HA sensors
+                if is_discharging and batt_power > 0:
+                    result["batteryImport"] = 0
+                    result["batteryExport"] = batt_power  # Discharging = export (from battery)
+                    result["batteryStatusText"] = status_text
+                    result["batteryLine"] = 1
+                elif is_charging and batt_power > 0:
+                    result["batteryImport"] = batt_power  # Charging = import (into battery)
+                    result["batteryExport"] = 0
+                    result["batteryStatusText"] = status_text
+                    result["batteryLine"] = 2
+                else:
+                    result["batteryImport"] = 0
+                    result["batteryExport"] = 0
+                    result["batteryStatusText"] = status_text
+                    result["batteryLine"] = 0
+
+                _LOGGER.debug("Battery: raw=%d, status=%d (%s), power=%d",
+                             raw_batt_power, battery_status, status_text, batt_power)
+
         # === LOAD POWER ===
         if any(k in values for k in ("energyFlowLoadTotalPower", "energyFlowLoad", "loadRealTimePower", "loadActivePower", "loadPower")):
             load_power = (
@@ -670,7 +594,7 @@ class DynamicTelemetryParser:
         if any(k in result for k in ("pvPower", "gridPower", "batteryPower", "loadPower", "dailyPowerGeneration")):
             _LOGGER.debug("=== PARSED VALUES ===")
             if "pvPower" in result:
-                _LOGGER.debug("PV: %dW (pv1=%d, pv2=%d)", result.get("pvPower", 0), pv1, pv2)
+                _LOGGER.debug("PV: %dW (pv1=%d, pv2=%d)", result.get("pvPower", 0), result.get("pv1Power", 0), result.get("pv2Power", 0))
             if "gridPower" in result:
                 _LOGGER.debug("Grid: %dW (import=%d, export=%d)", result.get("gridPower", 0), result.get("gridImport", 0), result.get("gridExport", 0))
             if "batteryPower" in result:
