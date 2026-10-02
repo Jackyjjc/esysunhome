@@ -85,3 +85,29 @@ def test_complete_three_phase_sum_includes_all_phases():
 def test_incomplete_power_dependencies(tp_type, values, absent):
     result = make_parser(tp_type)._compute_derived_values(values)
     assert absent.isdisjoint(result)
+
+
+def test_zero_soc_takes_priority_over_secondary_soc():
+    result = make_parser()._compute_derived_values({"battTotalSoc": 0, "batterySoc": 40})
+    assert result["batterySoc"] == 0
+
+
+def test_invalid_soc_is_omitted_not_zeroed():
+    assert "batterySoc" not in make_parser()._compute_derived_values({"battTotalSoc": 65535})
+
+
+@pytest.mark.parametrize("key", ["pv1Power", "batterySoc", "batteryPower", "systemRunMode", "loadPower"])
+def test_none_measurements_are_absent(key):
+    assert make_parser()._compute_derived_values({key: None}) == {}
+
+
+@pytest.mark.parametrize("primary,alias", [
+    ("invTemperature", "inverterTemp"),
+    ("dailyEnergyGeneration", "dailyPowerGeneration"),
+    ("dailyPowerConsumption", "dailyConsumption"),
+    ("gridVolt", "gridVoltage"),
+    ("gridFreq", "gridFrequency"),
+])
+def test_primary_zero_alias_is_preserved(primary, alias):
+    result = make_parser()._compute_derived_values({primary: 0, alias: 40})
+    assert result[alias] == 0

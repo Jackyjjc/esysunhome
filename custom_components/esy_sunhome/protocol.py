@@ -291,6 +291,8 @@ class DynamicTelemetryParser:
 
     def _compute_derived_values(self, values: Dict[str, Any]) -> Dict[str, Any]:
         """Compute derived values for compatibility."""
+        # None is not a measurement; explicit zero remains valid.
+        values = {key: value for key, value in values.items() if value is not None}
         result = dict(values)
         
         # Only combine inputs present in this packet. A register absent from
@@ -488,65 +490,32 @@ class DynamicTelemetryParser:
                     if result.get("batteryStatus") != 4:
                         result["batteryStatusText"] = "Standby"
 
-        # === BATTERY SOC ===
-        # Priority: battTotalSoc (addr 32) > batterySoc (addr 290)
-        if any(k in values for k in ("battTotalSoc", "batterySoc")):
-            soc = values.get("battTotalSoc") or values.get("batterySoc") or 0
-            if 0 <= soc <= 100:
-                result["batterySoc"] = soc
-            else:
-                result["batterySoc"] = 0
-        
-        # === BATTERY SOH ===
-        if "batterySoh" in values:
-            result["batterySoh"] = values.get("batterySoh", 0) or 0
-        
-        # === TEMPERATURES ===
-        if any(k in values for k in ("invTemperature", "inverterTemp")):
-            result["inverterTemp"] = values.get("invTemperature") or values.get("inverterTemp") or 0
-        if "dcdcTemperature" in values:
-            result["dcdcTemperature"] = values.get("dcdcTemperature") or 0
-        
-        # === ENERGY STATISTICS ===
-        if any(k in values for k in ("dailyEnergyGeneration", "dailyPowerGeneration")):
-            result["dailyPowerGeneration"] = values.get("dailyEnergyGeneration") or values.get("dailyPowerGeneration") or 0
-        if any(k in values for k in ("totalEnergyGeneration", "totalPowerGeneration")):
-            result["totalPowerGeneration"] = values.get("totalEnergyGeneration") or values.get("totalPowerGeneration") or 0
-        if any(k in values for k in ("dailyPowerConsumption", "dailyConsumption")):
-            result["dailyConsumption"] = values.get("dailyPowerConsumption") or values.get("dailyConsumption") or 0
-        if any(k in values for k in ("dailyGridConnectionPower", "dailyGridExport")):
-            result["dailyGridExport"] = values.get("dailyGridConnectionPower") or values.get("dailyGridExport") or 0
-        # Battery energy registers are not present in every partial MQTT frame.
-        # Omit them when absent so the coordinator can preserve its cached value,
-        # while still forwarding an explicit zero for a genuine daily reset.
-        if "dailyBattChargeEnergy" in values:
-            result["dailyBattCharge"] = values["dailyBattChargeEnergy"]
-        elif "dailyBattCharge" in values:
-            result["dailyBattCharge"] = values["dailyBattCharge"]
+        # Aliases use presence, not truthiness: zero SOC/energy/temperature
+        # is valid. Never manufacture missing numeric sensor values.
+        aliases = {
+            "batterySoc": ("battTotalSoc", "batterySoc"),
+            "inverterTemp": ("invTemperature", "inverterTemp"),
+            "dailyPowerGeneration": ("dailyEnergyGeneration", "dailyPowerGeneration"),
+            "totalPowerGeneration": ("totalEnergyGeneration", "totalPowerGeneration"),
+            "dailyConsumption": ("dailyPowerConsumption", "dailyConsumption"),
+            "dailyGridExport": ("dailyGridConnectionPower", "dailyGridExport"),
+            "dailyBattCharge": ("dailyBattChargeEnergy", "dailyBattCharge"),
+            "dailyBattDischarge": ("dailyBattDischargeEnergy", "dailyBattDischarge"),
+            "gridVoltage": ("gridVolt", "gridVoltage", "phaseAgridVoltage"),
+            "gridFrequency": ("gridFreq", "gridFrequency", "phaseAgridFrequency"),
+            "energyFlowPv": ("energyFlowPvTotalPower", "energyFlowPv"),
+            "energyFlowBatt": ("energyFlowBattPower", "energyFlowBatt"),
+            "energyFlowGrid": ("energyFlowGridPower", "energyFlowGrid"),
+            "energyFlowLoad": ("energyFlowLoadTotalPower", "energyFlowLoad"),
+        }
+        for target, sources in aliases.items():
+            for source in sources:
+                if source in values:
+                    result[target] = values[source]
+                    break
+        if "batterySoc" in result and not 0 <= result["batterySoc"] <= 100:
+            del result["batterySoc"]
 
-        if "dailyBattDischargeEnergy" in values:
-            result["dailyBattDischarge"] = values["dailyBattDischargeEnergy"]
-        elif "dailyBattDischarge" in values:
-            result["dailyBattDischarge"] = values["dailyBattDischarge"]
-        
-        # === VOLTAGE & FREQUENCY ===
-        # Single-phase models expose gridVolt/gridFreq; three-phase models expose
-        # per-phase values instead, so fall back to phase A.
-        if any(k in values for k in ("gridVolt", "gridVoltage", "phaseAgridVoltage")):
-            result["gridVoltage"] = (
-                values.get("gridVolt") or values.get("gridVoltage")
-                or values.get("phaseAgridVoltage") or 0
-            )
-        if any(k in values for k in ("gridFreq", "gridFrequency", "phaseAgridFrequency")):
-            result["gridFrequency"] = (
-                values.get("gridFreq") or values.get("gridFrequency")
-                or values.get("phaseAgridFrequency") or 0
-            )
-        if "batteryVoltage" in values:
-            result["batteryVoltage"] = values.get("batteryVoltage") or 0
-        if "batteryCurrent" in values:
-            result["batteryCurrent"] = values.get("batteryCurrent") or 0
-        
         # Run status is not operating mode. In particular, a status-only
         # packet must not reset the select to Regular Mode; mode 0 is valid.
         if "systemRunMode" in values:
@@ -574,24 +543,6 @@ class DynamicTelemetryParser:
                 result["ratedPower"] = rated * 100
             else:
                 result["ratedPower"] = rated
-        
-        # === METER/CT POWER ===
-        if "ct1Power" in values:
-            result["ct1Power"] = values.get("ct1Power") or 0
-        if "ct2Power" in values:
-            result["ct2Power"] = values.get("ct2Power") or 0
-        if "meterPower" in values:
-            result["meterPower"] = values.get("meterPower") or 0
-        
-        # === ENERGY FLOW (app display) ===
-        if any(k in values for k in ("energyFlowPvTotalPower", "energyFlowPv")):
-            result["energyFlowPv"] = values.get("energyFlowPvTotalPower") or values.get("energyFlowPv") or 0
-        if any(k in values for k in ("energyFlowBattPower", "energyFlowBatt")):
-            result["energyFlowBatt"] = values.get("energyFlowBattPower") or values.get("energyFlowBatt") or 0
-        if any(k in values for k in ("energyFlowGridPower", "energyFlowGrid")):
-            result["energyFlowGrid"] = values.get("energyFlowGridPower") or values.get("energyFlowGrid") or 0
-        if any(k in values for k in ("energyFlowLoadTotalPower", "energyFlowLoad")):
-            result["energyFlowLoad"] = values.get("energyFlowLoadTotalPower") or values.get("energyFlowLoad") or 0
         
         if any(k in result for k in ("pvPower", "gridPower", "batteryPower", "loadPower", "dailyPowerGeneration")):
             _LOGGER.debug("=== PARSED VALUES ===")
