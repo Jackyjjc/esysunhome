@@ -621,38 +621,25 @@ class DynamicTelemetryParser:
         if "batteryCurrent" in values:
             result["batteryCurrent"] = values.get("batteryCurrent") or 0
         
-        # === SYSTEM MODE ===
-        if "systemRunMode" in values or "systemRunStatus" in values:
-            MODE_NAMES = {
+        # Run status is not operating mode. In particular, a status-only
+        # packet must not reset the select to Regular Mode; mode 0 is valid.
+        if "systemRunMode" in values:
+            mode_names = {
                 1: "Regular Mode",
                 4: "Emergency Mode",
                 3: "Electricity Sell Mode",
-                5: "AC Charging Off Emergency Mode",  # MQTT register 5 value 5 is NOT BEM
+                5: "AC Charging Off Emergency Mode",
                 0: "Battery Priority Mode",
                 2: "Grid Priority Mode",
                 6: "PV Mode",
                 7: "Forced Off Grid Mode",
             }
-            
-            # systemRunMode (register 5) is the ACTUAL mode
-            running_mode = values.get("systemRunMode") or 1
-            
-            # systemRunStatus (register 6) is NOT the mode - it's a status indicator
-            run_status = values.get("systemRunStatus") or 0
-            
-            # The display mode should be the running mode
-            display_mode = running_mode
-            
-            result["systemRunMode"] = running_mode  # The actual mode
-            result["systemRunStatus"] = run_status  # Run status (not mode)
-            result["patternMode"] = running_mode    # For backwards compatibility
-            result["code"] = MODE_NAMES.get(display_mode, f"Unknown Mode ({display_mode})")
-            result["_modeCode"] = display_mode
-            result["_runningModeCode"] = running_mode
-            
-            _LOGGER.debug("Mode: systemRunMode=%d, systemRunStatus=%d, display='%s'", 
-                         running_mode, run_status, result["code"])
-        
+            mode = values["systemRunMode"]
+            result["patternMode"] = mode
+            result["code"] = mode_names.get(mode, f"Unknown Mode ({mode})")
+            result["_modeCode"] = mode
+            result["_runningModeCode"] = mode
+
         # === RATED POWER ===
         if "ratedPower" in values:
             rated = values.get("ratedPower") or 0
