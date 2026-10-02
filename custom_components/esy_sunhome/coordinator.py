@@ -37,8 +37,8 @@ class TelemetryData:
     """Container for telemetry data with attribute access."""
     
     def __init__(self, data: dict):
-        self._data = data
-        for key, value in data.items():
+        self._data = dict(data)
+        for key, value in self._data.items():
             if not key.startswith("_"):
                 setattr(self, key, value)
     
